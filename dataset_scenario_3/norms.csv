@@ -1,0 +1,4 @@
+group,energy_min,protein_min,dm_min,dm_max,conc_share_max,source
+low,252.0,3550.0,21.0,24.0,0.5,synthetic_demo_assumptions
+mid,260.0,3680.0,21.5,24.5,0.52,synthetic_demo_assumptions
+high,268.0,3850.0,22.0,25.0,0.55,synthetic_demo_assumptions

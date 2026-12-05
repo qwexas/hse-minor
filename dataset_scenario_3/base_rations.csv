@@ -1,0 +1,22 @@
+group,feed_name,kg,source
+low,Сено злаковое,3.0,synthetic_demo_assumptions
+low,Силос кукурузный,20.0,synthetic_demo_assumptions
+low,Сенаж люцерновый,8.0,synthetic_demo_assumptions
+low,Комбикорм КК-60,9.0,synthetic_demo_assumptions
+low,Ячмень дроблёный,1.5,synthetic_demo_assumptions
+low,Шрот подсолнечный,1.5,synthetic_demo_assumptions
+low,Патока кормовая,0.5,synthetic_demo_assumptions
+mid,Сено злаковое,3.0,synthetic_demo_assumptions
+mid,Силос кукурузный,20.0,synthetic_demo_assumptions
+mid,Сенаж люцерновый,8.0,synthetic_demo_assumptions
+mid,Комбикорм КК-60,9.0,synthetic_demo_assumptions
+mid,Ячмень дроблёный,1.5,synthetic_demo_assumptions
+mid,Шрот подсолнечный,1.5,synthetic_demo_assumptions
+mid,Патока кормовая,0.5,synthetic_demo_assumptions
+high,Сено злаковое,3.0,synthetic_demo_assumptions
+high,Силос кукурузный,20.0,synthetic_demo_assumptions
+high,Сенаж люцерновый,8.0,synthetic_demo_assumptions
+high,Комбикорм КК-60,9.5,synthetic_demo_assumptions
+high,Ячмень дроблёный,1.5,synthetic_demo_assumptions
+high,Шрот подсолнечный,2.0,synthetic_demo_assumptions
+high,Патока кормовая,0.5,synthetic_demo_assumptions
