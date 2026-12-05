@@ -1,5 +1,3 @@
-"""Offline, chronological evaluation of a one-day milk-yield forecast."""
-
 import argparse
 import hashlib
 import json
@@ -131,7 +129,7 @@ def evaluate(path: Path) -> dict[str, str | int | float]:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Offline, chronological evaluation of a one-day milk-yield forecast.")
     parser.add_argument("csv", type=Path, help="Path to the scenario 3 cows.csv")
     parser.add_argument("--write-production-model", type=Path, metavar="JSON")
     args = parser.parse_args()

@@ -1,5 +1,3 @@
-"""Minimum-cost group rations under the scenario 3 nutrition constraints."""
-
 import numpy as np
 import pandas as pd
 from scipy.optimize import linprog

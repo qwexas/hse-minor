@@ -1,5 +1,3 @@
-"""Inference for the packaged MVP milk-yield model."""
-
 import json
 from math import isfinite
 from pathlib import Path
