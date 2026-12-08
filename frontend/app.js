@@ -17,6 +17,20 @@ const importKinds = {
   norms: ["Нормы питательности", "Ограничения по энергии, протеину и сухому веществу."],
   base_rations: ["Исходные рационы", "Количество каждого корма для трёх групп."],
 };
+const mappedErpFields = new Set([
+  "ЦенаЗаКг", "СухоеВещество", "Энергия", "Протеин", "МинимумКг", "МаксимумКг", "Концентрат",
+]);
+const exchangeKinds = {
+  prices: "Цены кормов",
+  requirement: "Требование на корма",
+  anomaly: "Заявка на проверку данных",
+};
+const exchangeStatuses = {
+  sent: "Отправлено",
+  failed: "Ошибка",
+  disabled: "Не настроено",
+  pending: "Отправляется",
+};
 
 const numbers = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const rubles = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB" });
@@ -226,6 +240,38 @@ function calculationForm(calculation) {
   return form;
 }
 
+function erpNote(exchange) {
+  if (!exchange) return "";
+  if (exchange.status === "sent") {
+    return exchange.document ? ` В 1С создана заявка № ${exchange.document}.` : " Заявка передана в 1С.";
+  }
+  return " Заявку в 1С отправить не удалось, она сохранена в разделе «1С».";
+}
+
+function requirementForm(calculation) {
+  const submit = button("Передать в 1С", { type: "submit" });
+  submit.disabled = !calculation.groups.some((group) => group.status === "ok" && group.cow_count);
+  const form = node("form", { class: "surface action-line", "aria-labelledby": "erp-heading" },
+    node("div", { class: "action-text" },
+      node("h2", { id: "erp-heading" }, "Утверждение рациона"),
+      node("p", {}, state.erp_enabled
+        ? "Суточная потребность в кормах по группам уйдёт в 1С для списания со склада."
+        : "Интеграция с 1С не настроена. Требование сохранится в журнале обмена."),
+    ),
+    submit,
+  );
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    mutate(form, "Передаём потребность в 1С…", async () => {
+      const exchange = await request(`/calculations/${calculation.id}/requirement`, { method: "POST" });
+      return exchange.document
+        ? `Требование на корма создано в 1С, № ${exchange.document}.`
+        : "Требование на корма передано в 1С.";
+    });
+  };
+  return form;
+}
+
 function groupingNote(calculation) {
   if (calculation.group_by !== "forecast") {
     return node("p", { class: "muted" }, "Группировка по фактическому удою.");
@@ -413,6 +459,7 @@ function overview(calculation = state.latest, path = "overview") {
   if (calculation) view.append(groupingNote(calculation));
   if (calculation?.alerts?.length) view.append(alertList(calculation.alerts));
   view.append(metrics(calculation), groupBoard(calculation, path));
+  if (calculation) view.append(requirementForm(calculation));
   view.append(node("div", { class: "analytics" }, costComparison(calculation), trend()));
 }
 
@@ -440,7 +487,7 @@ function dataPage() {
       mutate(form, "Проверяем файл…", async () => {
         const result = await request(`/import/${kind}`, { method: "POST", form: upload });
         return {
-          text: `Файл принят. Строк в таблице: ${readout(result.rows)}.`,
+          text: `Файл принят. Строк в таблице: ${readout(result.rows)}.${erpNote(result.erp)}`,
           alerts: result.alerts,
         };
       });
@@ -460,6 +507,19 @@ function pricesPage() {
     return;
   }
   const inputs = [];
+  const extra = new Map();
+  for (const items of Object.values(state.erp_fields || {})) {
+    for (const item of items) {
+      if (!mappedErpFields.has(item.name) && !extra.has(item.name)) extra.set(item.name, item.title);
+    }
+  }
+  const extraValue = (feed, name) => {
+    const item = state.erp_fields?.[feed.feed_name]?.find((field) => field.name === name);
+    if (item?.value == null || item.value === "") return absent;
+    if (typeof item.value === "boolean") return item.value ? "Да" : "Нет";
+    if (typeof item.value === "number") return readout(item.value);
+    return item.value;
+  };
   const rows = state.feeds.map((feed, index) => {
     const field = node("input", {
       class: "price-input", id: `price-${index}`, type: "number", min: "0", max: "1000000", step: "any",
@@ -473,6 +533,7 @@ function pricesPage() {
       cell(readout(feed.energy_mj), "number"),
       cell(readout(feed.protein_g), "number"),
       cell(readout(feed.dm_kg), "number"),
+      ...[...extra.keys()].map((name) => cell(extraValue(feed, name))),
     ];
   });
   form.append(
@@ -480,6 +541,7 @@ function pricesPage() {
     table("Справочник кормов и цены", [
       ["Корм"], ["Цена, ₽/кг", "number"], ["Энергия, МДж/кг", "number"],
       ["Протеин, г/кг", "number"], ["Сухое вещество, кг/кг", "number"],
+      ...[...extra.values()].map((title) => [`${title} (1С)`]),
     ], rows),
     node("div", { class: "form-footer" },
       node("p", { class: "muted" }, "После изменения цен выполните новый расчёт."),
@@ -500,7 +562,84 @@ function pricesPage() {
       return "Цены сохранены. Выполните новый расчёт в разделе «Обзор».";
     });
   };
-  view.append(form);
+  view.append(form, priceSyncForm());
+}
+
+function priceSyncForm() {
+  const form = node("form", { class: "surface action-line", "aria-labelledby": "price-sync-heading" },
+    node("div", { class: "action-text" },
+      node("h2", { id: "price-sync-heading" }, "Корма из 1С"),
+      node("p", {}, state.erp_enabled
+        ? "Цены и новые корма будут загружены из справочника «Корма» в 1С."
+        : "Интеграция с 1С не настроена."),
+    ),
+    button("Загрузить корма из 1С", { type: "submit" }),
+  );
+  form.querySelector("button").disabled = !state.erp_enabled;
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    mutate(form, "Загружаем цены из 1С…", async () => {
+      const result = await request("/erp/prices", { method: "POST" });
+      return {
+        text: result.added || result.updated
+          ? `Из 1С добавлено кормов: ${readout(result.added)}, обновлено: ${readout(result.updated)}. Выполните новый расчёт в разделе «Обзор».`
+          : "Справочник кормов совпадает с 1С.",
+        alerts: result.alerts,
+      };
+    });
+  };
+  return form;
+}
+
+async function erpPage(drawRequest) {
+  view.setAttribute("aria-busy", "true");
+  view.append(empty("Загружаем журнал обмена…"));
+  let erp;
+  try {
+    erp = await request("/erp");
+  } catch (error) {
+    if (drawRequest !== routeRequest) return;
+    view.replaceChildren(empty("Журнал обмена недоступен."));
+    showError(error);
+    return;
+  } finally {
+    if (drawRequest === routeRequest) view.setAttribute("aria-busy", "false");
+  }
+  if (drawRequest !== routeRequest) return;
+  view.replaceChildren(node("p", { class: "muted" }, erp.enabled
+    ? "Интеграция с 1С включена. Цены загружаются из 1С, утверждённые рационы и аномалии передаются в 1С."
+    : "Интеграция с 1С не настроена. Заявки сохраняются в журнале и могут быть отправлены после настройки."));
+  const rowFor = (exchange) => {
+    const action = node("div", {});
+    if (exchange.kind !== "prices" && exchange.status !== "sent") {
+      const form = node("form", { class: "inline-form" }, button("Отправить повторно", {
+        type: "submit", class: "button secondary compact",
+      }));
+      form.onsubmit = (event) => {
+        event.preventDefault();
+        mutate(form, "Отправляем в 1С…", async () => {
+          const result = await request(`/erp/exchanges/${exchange.id}/retry`, { method: "POST" });
+          return result.document ? `Отправлено, в 1С создан документ № ${result.document}.` : "Отправлено в 1С.";
+        });
+      };
+      action.append(form);
+    }
+    return [
+      node("th", { scope: "row" }, timestampLabel(exchange.created_at)),
+      cell(exchangeKinds[exchange.kind] || exchange.kind),
+      cell(exchange.calculation_id
+        ? link(`№ ${exchange.calculation_id}`, `#history/${exchange.calculation_id}`, "")
+        : absent),
+      cell(exchangeStatuses[exchange.status] || exchange.status),
+      cell(exchange.document || exchange.error || absent),
+      cell(action, "cell-action"),
+    ];
+  };
+  view.append(node("section", { class: "surface" }, heading("Журнал обмена с 1С", "Последние 50 операций."),
+    pager("Журнал обмена с 1С", [
+      ["Время"], ["Операция"], ["Расчёт"], ["Статус"], ["Документ 1С / ошибка"], ["Действие", "cell-action"],
+    ], erp.exchanges, rowFor),
+  ));
 }
 
 function historyPage() {
@@ -599,8 +738,11 @@ async function render({ focus = false } = {}) {
   if (!state) return;
   const drawRequest = ++routeRequest;
   const [route, nested, detail] = location.hash.slice(1).split("/");
-  const active = ["overview", "data", "prices", "history"].includes(route) ? route : "overview";
-  const headings = { overview: "Обзор кормления", data: "Входные данные", prices: "Цены на корма", history: "История расчётов" };
+  const active = ["overview", "data", "prices", "history", "erp"].includes(route) ? route : "overview";
+  const headings = {
+    overview: "Обзор кормления", data: "Входные данные", prices: "Цены на корма",
+    history: "История расчётов", erp: "Обмен с 1С",
+  };
   navigation.forEach((item) => {
     if (item.hash === `#${active}`) item.setAttribute("aria-current", "page");
     else item.removeAttribute("aria-current");
@@ -611,6 +753,7 @@ async function render({ focus = false } = {}) {
   view.setAttribute("aria-busy", "false");
   if (active === "data") dataPage();
   else if (active === "prices") pricesPage();
+  else if (active === "erp") await erpPage(drawRequest);
   else if (active === "history" && /^\d+$/.test(nested || "")) {
     title.textContent = Object.hasOwn(groupNames, detail) ? groupNames[detail] : `Расчёт № ${nested}`;
     view.setAttribute("aria-busy", "true");

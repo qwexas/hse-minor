@@ -1,14 +1,17 @@
 import csv
+import json
 import unittest
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import httpx
 from fastapi.testclient import TestClient
 from httpx import Response
 
 from ml.production_forecast import MODEL_VERSION
 
+from .erp import ErpSettings
 from .main import create_app
 from .storage import database
 
@@ -190,3 +193,151 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(state["latest"], result)
         self.assertEqual(state["history"][-1]["group_by"], "observed")
         self.assertEqual(state["history"][-1]["forecasted_cow_count"], 0)
+
+
+class ErpTest(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        self.db_path = Path(directory) / "database.sqlite3"
+        self.requests: list[httpx.Request] = []
+        self.online = True
+        self.prices = {"prices": [
+            {"feed_name": "Шрот подсолнечный", "price_rub_kg": 58, "fields": [
+                {"name": "ЦенаЗаКг", "title": "Цена за кг", "value": 58},
+                {"name": "Поставщик", "title": "Поставщик", "value": "Агроторг"},
+                {"name": "Органический", "title": "Органический", "value": True},
+                {"name": "ДатаЗакупки", "value": None},
+            ]},
+            {"feed_name": "Неизвестный корм", "price_rub_kg": 10},
+        ]}
+        settings = ErpSettings(url="http://onec.test/farm/hs/ration", user="integration", password="secret")
+        transport = httpx.MockTransport(self.handle)
+        self.client = self.enterContext(TestClient(create_app(self.db_path, settings, transport)))
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if not self.online:
+            raise httpx.ConnectError("connection refused", request=request)
+        self.requests.append(request)
+        if request.url.path.endswith("/prices"):
+            return httpx.Response(200, json=self.prices)
+        return httpx.Response(201, json={"number": f"0000{len(self.requests)}"})
+
+    def test_requirement_is_sent_with_daily_totals(self) -> None:
+        result = self.client.post("/api/calculate", json={}).json()
+        response = self.client.post(f'/api/calculations/{result["id"]}/requirement')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "sent")
+        self.assertEqual(response.json()["document"], "00001")
+        sent = self.requests[-1]
+        self.assertEqual(sent.url.path, "/farm/hs/ration/requirements")
+        self.assertEqual(sent.headers["authorization"], "Basic aW50ZWdyYXRpb246c2VjcmV0")
+        payload = json.loads(sent.content)
+        self.assertEqual(payload["calculation_id"], result["id"])
+        self.assertEqual([group["cow_count"] for group in payload["groups"]],
+                         [group["cow_count"] for group in result["groups"]])
+        total = sum(item["kg"] for item in payload["totals"])
+        expected = sum(feed["kg_total"] for group in payload["groups"] for feed in group["feeds"])
+        self.assertAlmostEqual(total, expected, places=1)
+        self.assertEqual(self.client.post("/api/calculations/999/requirement").status_code, 404)
+
+    def test_import_anomaly_creates_request_and_failures_can_be_retried(self) -> None:
+        self.online = False
+        response = self.client.post("/api/import/cows", files={"file": (
+            "cows.csv", b"cow_id,date,milk_kg_day,fat_pct,protein_pct\nA,2026-10-01,71,4,3\n", "text/csv",
+        )})
+        self.assertEqual(response.status_code, 200, response.text)
+        exchange = response.json()["erp"]
+        self.assertEqual(exchange["status"], "failed")
+        self.online = True
+        retried = self.client.post(f'/api/erp/exchanges/{exchange["id"]}/retry')
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(retried.json()["status"], "sent")
+        payload = json.loads(self.requests[-1].content)
+        self.assertEqual(payload["source"], "import:cows")
+        self.assertEqual(payload["alerts"][0]["row"], 2)
+        self.assertEqual(self.client.post(f'/api/erp/exchanges/{exchange["id"]}/retry').status_code, 422)
+        log = self.client.get("/api/erp").json()
+        self.assertTrue(log["enabled"])
+        self.assertEqual([item["id"] for item in log["exchanges"]], [exchange["id"]])
+
+    def test_calculation_alerts_are_sent(self) -> None:
+        norms = self.client.get("/api/state").json()["norms"]
+        norms[0]["energy_min"] = 9999
+        content = StringIO()
+        writer = csv.DictWriter(content, fieldnames=norms[0].keys())
+        writer.writeheader()
+        writer.writerows(norms)
+        self.client.post("/api/import/norms", files={"file": ("norms.csv", content.getvalue().encode(), "text/csv")})
+        result = self.client.post("/api/calculate", json={}).json()
+        payload = json.loads(self.requests[-1].content)
+        self.assertEqual(payload["source"], "calculation")
+        self.assertEqual(payload["calculation_id"], result["id"])
+        self.assertEqual(payload["alerts"], result["alerts"])
+
+    def test_prices_are_loaded_from_erp(self) -> None:
+        response = self.client.post("/api/erp/prices")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["updated"], 1)
+        self.assertEqual(response.json()["alerts"][0]["level"], "warning")
+        feeds = {row["feed_name"]: row["price_rub_kg"] for row in self.client.get("/api/state").json()["feeds"]}
+        self.assertEqual(feeds["Шрот подсолнечный"], 58)
+        fields = self.client.get("/api/state").json()["erp_fields"]
+        self.assertEqual(list(fields), ["Шрот подсолнечный"])
+        self.assertEqual([item["name"] for item in fields["Шрот подсолнечный"]],
+                         ["ЦенаЗаКг", "Поставщик", "Органический", "ДатаЗакупки"])
+        self.assertEqual(fields["Шрот подсолнечный"][1]["value"], "Агроторг")
+        self.assertIs(fields["Шрот подсолнечный"][2]["value"], True)
+        self.assertEqual(fields["Шрот подсолнечный"][3]["title"], "ДатаЗакупки")
+        self.prices = {"prices": [{"feed_name": "Шрот подсолнечный", "price_rub_kg": -1}]}
+        self.assertEqual(self.client.post("/api/erp/prices").status_code, 502)
+        self.online = False
+        self.assertEqual(self.client.post("/api/erp/prices").status_code, 502)
+
+    def test_new_feed_from_erp_is_added_and_used(self) -> None:
+        def feed(name: str, price: float, **values: object) -> dict[str, object]:
+            return {"feed_name": name, "price_rub_kg": price, "fields": [
+                {"name": key, "title": key, "value": value} for key, value in values.items()
+            ]}
+
+        complete = {"СухоеВещество": 90, "Энергия": 12.5, "Протеин": 400, "МинимумКг": 0,
+                    "МаксимумКг": 4, "Концентрат": True}
+        self.prices = {"prices": [
+            feed("Шрот соевый", 1, **complete),
+            feed("Отруби", 5, СухоеВещество=120, Энергия=9),
+            feed("Жом", 3, **{**complete, "СухоеВещество": 0.25}),
+            feed("Сено злаковое", 7, Энергия=7.9),
+        ]}
+        response = self.client.post("/api/erp/prices")
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual((body["added"], body["updated"]), (2, 1))
+        self.assertEqual(len(body["alerts"]), 1)
+        self.assertEqual(body["alerts"][0]["message"],
+                         "Корм «Отруби» из 1С не добавлен. сухое вещество: 120, ожидается от 0,1 до 100 %; "
+                         "протеин: нет в 1С; минимум, кг: нет в 1С; максимум, кг: нет в 1С; концентрат: нет в 1С.")
+        feeds = {row["feed_name"]: row for row in self.client.get("/api/state").json()["feeds"]}
+        self.assertNotIn("Отруби", feeds)
+        self.assertEqual(feeds["Шрот соевый"], {
+            "feed_name": "Шрот соевый", "price_rub_kg": 1.0, "dm_kg": 0.9, "energy_mj": 12.5,
+            "protein_g": 400.0, "min_kg": 0.0, "max_kg": 4.0, "is_concentrate": 1,
+        })
+        self.assertEqual(feeds["Жом"]["dm_kg"], 0.25)
+        self.assertEqual((feeds["Сено злаковое"]["price_rub_kg"], feeds["Сено злаковое"]["energy_mj"]), (7.0, 7.9))
+        result = self.client.post("/api/calculate", json={}).json()
+        soy = [item["optimized_kg"] for group in result["groups"] for item in group["ration"]
+               if item["feed_name"] == "Шрот соевый"]
+        self.assertEqual(len(soy), 3)
+        self.assertGreater(max(soy), 0)
+        again = self.client.post("/api/erp/prices").json()
+        self.assertEqual((again["added"], again["updated"]), (0, 0))
+
+    def test_disabled_integration_keeps_requests(self) -> None:
+        with TestClient(create_app(self.db_path, ErpSettings())) as offline:
+            self.assertFalse(offline.get("/api/state").json()["erp_enabled"])
+            result = offline.post("/api/calculate", json={}).json()
+            response = offline.post(f'/api/calculations/{result["id"]}/requirement')
+            self.assertEqual(response.status_code, 502)
+            self.assertEqual(offline.post("/api/erp/prices").status_code, 502)
+            exchanges = offline.get("/api/erp").json()["exchanges"]
+            self.assertEqual([item["status"] for item in exchanges], ["disabled", "disabled"])
+        self.assertEqual(self.client.post(f'/api/erp/exchanges/{exchanges[1]["id"]}/retry').json()["status"], "sent")

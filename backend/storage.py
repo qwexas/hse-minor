@@ -36,6 +36,23 @@ def initialize(path: Path) -> None:
                 current INTEGER NOT NULL CHECK (current IN (0, 1))
             )
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS erp_exchanges (
+                id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                calculation_id INTEGER,
+                payload TEXT,
+                document TEXT,
+                error TEXT
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS erp_feed_fields (
+                feed_name TEXT PRIMARY KEY, fields TEXT NOT NULL
+            )
+        """)
         for kind in SCHEMAS:
             found = connection.execute(
                 "SELECT 1 FROM inputs WHERE kind = ?", (kind,),

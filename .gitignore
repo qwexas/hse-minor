@@ -9,3 +9,5 @@ __pycache__/
 *.sqlite3-wal
 dataset_scenario_3.zip
 graphify-out/
+1c_base/*
+!1c_base/1Cv8.1CD

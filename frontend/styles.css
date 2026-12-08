@@ -272,3 +272,4 @@ input::file-selector-button { min-height: 1.95rem; padding-inline: .4rem; border
 @media (prefers-reduced-motion: reduce) {
   .button:active:enabled, a.button:active { translate: none; }
 }
+.inline-form { display: inline; }
